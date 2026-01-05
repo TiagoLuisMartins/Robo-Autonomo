@@ -1,0 +1,886 @@
+/*
+Nome ALUNO A- Tiago Luis Freitas Martins
+Nome ALUNO B- Paulo Valquaresma
+IPLEIRIA - Instituto Politécnico de Leiria
+ESTG - Escola Superior de Tecnologia e Gestão
+LEAU- Licenciatura em Engenharia Automovel
+SEEV - Sistemas Elétricos e Eletrónicos de Veículos*/
+#include "Arduino.h"
+#include <Wire.h>
+#include <TFLI2C.h>
+#include <ESP32Servo.h>
+#include <NewPing.h>
+#include <SPI.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ILI9341.h>
+
+// ==========================================
+// DEFINIÇÕES DE PINOS
+// ==========================================
+#define START 3 //D3
+#define EMERGENCIA 0 //D2
+
+#define PIN_BUZZER 15
+
+#define MAX_INCIDENTES 10
+
+// TFT
+#define TFT_CS    2
+#define TFT_DC    13
+#define TFT_RST   -1  // ligado 3.3V
+#define TFT_MOSI  23
+#define TFT_SCLK  18
+
+#define COR_VERDE      ILI9341_GREEN
+#define COR_VERMELHA   ILI9341_BLUE
+#define COR_AZUL       ILI9341_RED
+#define COR_AMARELO    ILI9341_CYAN
+#define COR_FUNDO      ILI9341_BLACK
+#define COR_TEXTO      ILI9341_WHITE
+#define COR_LARANJA      0x053F
+
+// Servomotor
+#define SERVO_PIN 5
+#define SERVO_CHANNEL 8
+#define SERVO_FREQ 50
+#define SERVO_RES 14
+
+// Motores (L298N)
+#define MOTOR_CHANNEL_A 2
+#define MOTOR_CHANNEL_B 4
+#define MOTOR_FREQ 1000
+#define MOTOR_RES 8
+#define ENA 14
+#define IN1 27
+#define IN2 26
+#define ENB 4
+#define IN3 16
+#define IN4 17
+
+// Ultrassons (Traseiros)
+#define TRIG_L 25
+#define ECHO_L 34
+#define TRIG_C 32
+#define ECHO_C 35
+#define TRIG_R 33
+#define ECHO_R 36
+#define MAX_DISTANCE 200
+
+// ==========================================
+// OBJETOS E ESTRUTURAS
+// ==========================================
+const int minPulse = 410;  // approx 0.5ms
+const int maxPulse = 1965; // approx 2.4ms
+
+typedef struct {
+	int distL;
+	int distC;
+	int distR;
+} SensorData;
+
+TFLI2C tflI2C;
+Servo ServoLidar;
+
+NewPing sonarL(TRIG_L, ECHO_L, MAX_DISTANCE);
+NewPing sonarC(TRIG_C, ECHO_C, MAX_DISTANCE);
+NewPing sonarR(TRIG_R, ECHO_R, MAX_DISTANCE);
+
+// ==========================================
+// VARIÁVEIS GLOBAIS
+// ==========================================
+
+volatile bool sistemaAtivo = false;
+unsigned long start_time = 0;
+unsigned long last_start_time = 0;
+
+unsigned long stop_time = 0;
+unsigned long last_stop_time = 0;
+
+const int DEBOUNCE_DELAY = 250;
+
+volatile int anguloAtual = 90;
+
+int16_t lidarDist;
+int16_t lidarAddr = TFL_DEF_ADR;
+
+// FreeRTOS Handles
+QueueHandle_t xQueueLIDAR;
+QueueHandle_t xQueueSensores;
+
+SemaphoreHandle_t xSemaforoLIDAR;
+SemaphoreHandle_t xMutexSerial;
+SemaphoreHandle_t xSemaforoContagem;
+
+TaskHandle_t xHandleSensorTras = NULL;
+
+// ==========================================
+// PROTÓTIPOS
+// ==========================================
+void IRAM_ATTR isrStart();
+//void IRAM_ATTR isrStop();
+void vTFT_INTERFACE(void *pvParameters);
+void vTFT_DADOS(void *pvParameters);
+void vLIDAR(void *pvParameters);
+void vSERVO(void *pvParameters);
+void writeServo(int pin, int angle);
+void vULTRASOM(void *pvParameters);
+void gerirBuzzer(int distancia);
+void vMOTORES(void *pvParameters);
+void moverFrente(int velocidade);
+void moverTras(int velocidade);
+void rodarEsquerda(int velocidade);
+void rodarDireita(int velocidade);
+void parar();
+
+Adafruit_ILI9341 tft = Adafruit_ILI9341(TFT_CS, TFT_DC, TFT_RST);
+String mensagemEstado = "AGUARDANDO...";
+
+// ==========================================
+// SETUP
+// ==========================================
+void setup() {
+	Serial.begin(115200);
+
+	pinMode(ECHO_L, INPUT);
+	pinMode(ECHO_C, INPUT);
+	pinMode(ECHO_R, INPUT);
+
+	pinMode(START, INPUT_PULLUP);
+	pinMode(EMERGENCIA, INPUT_PULLUP);
+
+	// Criar Queues e Semáforo
+	xQueueLIDAR = xQueueCreate(1, sizeof(int));
+	xQueueSensores = xQueueCreate(1, sizeof(SensorData));
+	xSemaforoLIDAR = xSemaphoreCreateBinary();
+	xSemaforoContagem = xSemaphoreCreateCounting(MAX_INCIDENTES, 0);
+	xMutexSerial = xSemaphoreCreateMutex();
+
+	if (xQueueLIDAR == NULL || xSemaforoLIDAR == NULL) {
+		Serial.println("Erro FreeRTOS");
+		while (1)
+			;
+	}
+
+	attachInterrupt(digitalPinToInterrupt(START), isrStart, FALLING);
+	//attachInterrupt(digitalPinToInterrupt(EMERGENCIA), isrStop, FALLING);
+
+	// Criar Tarefas
+	xTaskCreatePinnedToCore(vTFT_INTERFACE, "TaskTFT", 4096, NULL, 1, NULL, 1); // TAREFA 1
+	xTaskCreatePinnedToCore(vLIDAR, "TaskLidar", 2048, NULL, 2, NULL, 1); // TAREFA 2
+	xTaskCreatePinnedToCore(vSERVO, "TaskServo", 2048, NULL, 2, NULL, 1); // TAREFA 3
+	xTaskCreatePinnedToCore(vULTRASOM, "TaskUltrasom", 2048, NULL, 1,
+			&xHandleSensorTras, 1); // TAREFA 4
+	xTaskCreatePinnedToCore(vMOTORES, "TaskMotores", 4096, NULL, 3, NULL, 1); // TAREFA 5
+	xSemaphoreTake(xMutexSerial, portMAX_DELAY);
+	{
+		Serial.println("--- ROBO INICIADO ---");
+	}
+	xSemaphoreGive(xMutexSerial);
+}
+
+void loop() {
+	vTaskDelete(NULL);
+}
+
+// ==========================================
+// IMPLEMENTAÇÃO DAS TAREFAS
+// ==========================================
+
+// --- TAREFA 1: TFT ---
+void vTFT_INTERFACE(void *pvParameters) {
+
+// Inicializar
+	tft.begin();
+
+	tft.setRotation(4);
+
+	tft.fillScreen(COR_FUNDO);
+
+	tft.setTextColor(COR_TEXTO);
+	tft.setTextSize(3);
+	tft.setCursor(50, 30);
+	tft.println("PROJETO SEEV");
+
+	tft.setTextSize(2);
+	tft.setCursor(80, 80);
+	tft.println("Tiago E Paulo");
+	tft.setCursor(100, 110);
+	tft.println("2025/2026");
+	tft.setTextColor(COR_AZUL);
+	tft.setCursor(80, 160);
+	tft.println("ROBO AUTONOMO");
+	tft.setTextColor(COR_AMARELO);
+	tft.setTextSize(2);
+	tft.setCursor(60, 190);
+	tft.println("PRESSIONE START");
+
+	while (sistemaAtivo == false) {
+		vTaskDelay(pdMS_TO_TICKS(100));
+	}
+
+// Limpar ecrã
+	tft.fillScreen(COR_FUNDO);
+
+// --- 1. BARRAS VERMELHAS LATERAIS ---
+// Barra Esquerda
+	tft.drawRect(18, 94, 38, 134, COR_VERMELHA);
+	tft.drawRect(19, 95, 36, 132, COR_VERMELHA); // Linha dupla para engrossar
+
+// Barra Central
+	tft.drawRect(141, 5, 38, 124, COR_VERMELHA);
+	tft.drawRect(142, 6, 36, 122, COR_VERMELHA); // Linha dupla
+
+// Barra Direita
+	tft.drawRect(270, 94, 38, 134, COR_VERMELHA);
+	tft.drawRect(271, 95, 36, 132, COR_VERMELHA); // Linha dupla
+
+// Caixa Esquerda
+	tft.fillRect(18, 62, 38, 22, COR_AZUL);
+
+// Caixa Direita
+	tft.fillRect(270, 62, 38, 22, COR_AZUL);
+// --- 2. CENTRO ---
+// Caixa Azul Superior
+	tft.drawRect(74, 130, 180, 50, COR_AZUL);
+
+// Caixa Azul Inferior (ANG / DIST)
+	tft.drawRect(62, 180, 202, 50, COR_AZUL);
+
+// Texto
+	tft.setTextColor(COR_TEXTO);
+	tft.setTextSize(2);
+	tft.setCursor(80, 140);
+	tft.print("ANG: ");
+
+	tft.setCursor(140, 160);
+	tft.print("DIST: ");
+
+	tft.setTextSize(1);
+	tft.setCursor(29, 68);
+	tft.print("ESQ");
+
+	tft.setCursor(280, 68);
+	tft.print("DRT");
+
+//Criamos aqui para so atualizar os dados depois de criar o layout
+	xTaskCreatePinnedToCore(vTFT_DADOS, "TaskDadosTFT", 2048, NULL, 1, NULL, 1);
+
+	vTaskDelete(NULL);
+}
+void vTFT_DADOS(void *pvParameters) {
+
+	SensorData leituras;
+	int dist;
+	String ultimaMensagem = "";
+	int ultimosIncidentes = -1;
+
+	for (;;) {
+
+		int incidentesAtuais = uxSemaphoreGetCount(xSemaforoContagem);
+
+		if (incidentesAtuais != ultimosIncidentes) {
+
+			tft.fillRect(0, 0, 130, 30, COR_FUNDO);
+
+			tft.setCursor(5, 10);
+			tft.setTextColor(COR_VERMELHA);
+			tft.setTextSize(2);
+
+			tft.print("OBST ");
+			tft.print(incidentesAtuais);
+			tft.print("/");
+			tft.print(MAX_INCIDENTES);
+
+			// 3. Atualiza a memória
+			ultimosIncidentes = incidentesAtuais;
+		}
+
+		// ATUALIZAR ANGULO
+		// Apagar valor antigo (Caixa preta pequena)
+		tft.fillRect(140, 140, 60, 16, COR_FUNDO);
+
+		// Escrever novo valor
+		tft.setCursor(140, 140);
+		tft.setTextColor(COR_TEXTO);
+		tft.setTextSize(2);
+		tft.print(anguloAtual);
+
+		//ATUALIZAR DISTÂNCIA
+		// Apagar valor antigo
+		tft.fillRect(200, 160, 50, 16, COR_FUNDO);
+
+		tft.setCursor(200, 160);
+
+		// Mostrar valor se for obstáculo perto (< 20cm)
+		if (lidarDist > 0 && lidarDist <= 20) {
+			tft.setTextColor(COR_VERMELHA);
+			tft.setTextSize(2);
+			tft.print(lidarDist);
+			tft.setTextSize(1);
+			tft.print("cm");
+		} else {
+			tft.fillRect(210, 160, 50, 16, COR_FUNDO);
+			tft.setCursor(200, 160);
+			tft.setTextColor(COR_VERDE);
+			tft.setTextSize(2);
+			tft.print(lidarDist);
+			tft.setTextSize(1);
+			tft.print("cm");
+		}
+
+		if (mensagemEstado != ultimaMensagem) {
+
+			tft.fillRect(64, 182, 198, 46, COR_FUNDO);
+
+			//Escrever a nova mensagem
+			tft.setCursor(70, 198);
+			tft.setTextColor(COR_AMARELO);
+			tft.setTextSize(1);
+
+			tft.print(mensagemEstado);
+
+			//Atualizar a memória
+			ultimaMensagem = mensagemEstado;
+		}
+
+		if (xQueuePeek(xQueueSensores, &leituras, 0) == pdPASS) {
+
+			dist = leituras.distL;
+
+			tft.fillRect(20, 183, 34, 43, COR_VERDE);
+
+			//Barra Esquerda
+			if (dist > 0 && dist <= 20) {
+				// PERIGO: Desenha Laranja e Vermelho em cima
+				tft.fillRect(20, 140, 34, 43, COR_LARANJA);
+				tft.fillRect(20, 97, 34, 43, COR_VERMELHA);
+			} else if (dist > 20 && dist <= 50) {
+				// AVISO: Desenha Laranja, Apaga Vermelho
+				tft.fillRect(20, 140, 34, 43, COR_LARANJA);
+				tft.fillRect(20, 97, 34, 43, COR_FUNDO);
+			} else {
+				// LIVRE: Apaga Laranja e Vermelho
+				tft.fillRect(20, 140, 34, 43, COR_FUNDO);
+				tft.fillRect(20, 97, 34, 43, COR_FUNDO);
+			}
+
+			//Barra Centro
+			dist = leituras.distC;
+
+			tft.fillRect(143, 87, 34, 40, COR_VERDE);
+
+			if (dist > 0 && dist <= 20) {
+				// PERIGO
+				tft.fillRect(143, 47, 34, 40, COR_LARANJA);
+				tft.fillRect(143, 7, 34, 40, COR_VERMELHA);
+			} else if (dist > 20 && dist <= 50) {
+				// AVISO
+				tft.fillRect(143, 47, 34, 40, COR_LARANJA);
+				tft.fillRect(143, 7, 34, 40, COR_FUNDO);
+			} else {
+				// LIVRE
+				tft.fillRect(143, 47, 34, 40, COR_FUNDO);
+				tft.fillRect(143, 7, 34, 40, COR_FUNDO);
+			}
+
+			//Barra Direita
+			dist = leituras.distR;
+
+			tft.fillRect(272, 183, 34, 43, COR_VERDE);
+
+			if (dist > 0 && dist <= 20) {
+				// PERIGO
+				tft.fillRect(272, 140, 34, 43, COR_LARANJA);
+				tft.fillRect(272, 97, 34, 43, COR_VERMELHA);
+			} else if (dist > 20 && dist <= 50) {
+				// AVISO
+				tft.fillRect(272, 140, 34, 43, COR_LARANJA);
+				tft.fillRect(272, 97, 34, 43, COR_FUNDO);
+			} else {
+				// LIVRE
+				tft.fillRect(272, 140, 34, 43, COR_FUNDO);
+				tft.fillRect(272, 97, 34, 43, COR_FUNDO);
+			}
+		}
+		// Atualiza a cada 200ms
+		vTaskDelay(pdMS_TO_TICKS(200));
+	}
+}
+// --- TAREFA 2: LiDAR ---
+void vLIDAR(void *pvParameters) {
+	Wire.begin();
+	int xDistToSend;
+
+	for (;;) {
+		if (sistemaAtivo == false) {
+			vTaskDelay(pdMS_TO_TICKS(100));
+			continue; // Volta ao início do loop
+		}
+		//Lê o sensor
+		if (tflI2C.getData(lidarDist, lidarAddr)) {
+			xDistToSend = lidarDist;
+
+			//Envia dados para a fila
+			xQueueOverwrite(xQueueLIDAR, &xDistToSend);
+
+			xSemaphoreGive(xSemaforoLIDAR);
+		}
+
+		// 10ms = ~100Hz
+		vTaskDelay(pdMS_TO_TICKS(10));
+	}
+}
+
+// --- TAREFA 3: Servo ---
+void vSERVO(void *pvParameters) {
+
+	xSemaphoreTake(xMutexSerial, portMAX_DELAY);
+	{
+		if (!ledcAttachChannel(SERVO_PIN, SERVO_FREQ, SERVO_RES,
+		SERVO_CHANNEL)) {
+			Serial.println("Servo Attach Failed!");
+		} else {
+			Serial.println("Servo Attached Successfully via Native LEDC");
+		}
+		xSemaphoreGive(xMutexSerial); // Liberta logo a seguir
+	}
+
+
+	writeServo(SERVO_PIN, 90);
+
+	for (;;) {
+		if (sistemaAtivo == false) {
+			writeServo(SERVO_PIN, 90);      // Mantém centrado enquanto espera
+			vTaskDelay(pdMS_TO_TICKS(100));
+			continue;
+		}
+		// 0 a 180
+		for (int angulo = 0; angulo <= 180; angulo += 2) {
+
+			xSemaphoreTake(xSemaforoLIDAR, portMAX_DELAY);
+			writeServo(SERVO_PIN, angulo);
+			anguloAtual = angulo;
+		}
+		//180 a 0
+		for (int angulo = 180; angulo >= 0; angulo -= 2) {
+
+			xSemaphoreTake(xSemaforoLIDAR, portMAX_DELAY);
+			writeServo(SERVO_PIN, angulo);
+			anguloAtual = angulo;
+			//Serial.println(angulo);
+		}
+	}
+}
+
+void writeServo(int pin, int angle) {
+	if (angle < 0)
+		angle = 0;
+	if (angle > 180)
+		angle = 180;
+// Map angle (0-180) to Pulse Width (minPulse-maxPulse)
+	int dutyCycle = map(angle, 0, 180, minPulse, maxPulse);
+
+// Write to hardware
+	ledcWrite(pin, dutyCycle);
+}
+
+// --- TAREFA 4: Ultrassons ---
+void vULTRASOM(void *pvParameters) {
+// Variáveis locais para cálculo
+	int rawDistR, rawDistC, rawDistL;
+	unsigned int xdistL, old_xdistL = MAX_DISTANCE;
+	unsigned int xdistC, old_xdistC = MAX_DISTANCE;
+	unsigned int xdistR, old_xdistR = MAX_DISTANCE;
+
+	SensorData leituras;
+
+	for (;;) {
+		if (sistemaAtivo == false) {
+			vTaskDelay(pdMS_TO_TICKS(100));
+			continue;
+		}
+		// Leitura
+		rawDistR = sonarR.ping_cm();
+		vTaskDelay(pdMS_TO_TICKS(20));
+		rawDistC = sonarC.ping_cm();
+		vTaskDelay(pdMS_TO_TICKS(20));
+		rawDistL = sonarL.ping_cm();
+
+		if (rawDistR == 0)
+			rawDistR = MAX_DISTANCE;
+		if (rawDistC == 0)
+			rawDistC = MAX_DISTANCE;
+		if (rawDistL == 0)
+			rawDistL = MAX_DISTANCE;
+
+		// Filtro
+		xdistL = 0.8 * old_xdistL + 0.2 * rawDistL;
+		old_xdistL = xdistL;
+		xdistC = 0.8 * old_xdistC + 0.2 * rawDistC;
+		old_xdistC = xdistC;
+		xdistR = 0.8 * old_xdistR + 0.2 * rawDistR;
+		old_xdistR = xdistR;
+
+		// CALCULAR A MENOR DISTÂNCIA
+		int menorDistancia = xdistC; // Começa por assumir que é o centro
+
+		// Se a esquerda for menor, ganha a esquerda
+		if (xdistL < menorDistancia) {
+			menorDistancia = xdistL;
+		}
+		// Se a direita for menor, ganha a direita
+		if (xdistR < menorDistancia) {
+			menorDistancia = xdistR;
+		}
+
+		// Passa a pior distância ao Buzzer
+		gerirBuzzer(menorDistancia);
+
+		// PREENCHER E ENVIAR TUDO JUNTO
+		leituras.distL = xdistL;
+		leituras.distC = xdistC;
+		leituras.distR = xdistR;
+		if (xQueueOverwrite(xQueueSensores, &leituras) != pdPASS) {
+
+		}
+		// Envia a estrutura completa (&leituras)
+		xSemaphoreTake(xMutexSerial, portMAX_DELAY);
+		{
+			Serial.println("Erro Queue Ultrasom");
+			xSemaphoreGive(xMutexSerial);
+		}
+		vTaskDelay(pdMS_TO_TICKS(60));
+	}
+}
+
+// --- TAREFA 5: Motores ---
+void vMOTORES(void *pvParameters) {
+	pinMode(IN1, OUTPUT);
+	pinMode(IN2, OUTPUT);
+	pinMode(IN3, OUTPUT);
+	pinMode(IN4, OUTPUT);
+
+	SensorData dadosTras;
+	UBaseType_t uxPriority;
+
+	int memoriaEsq = 200;
+	int memoriaDir = 200;
+	int leituraLiDAR = 0;
+	const int DIST_PARAGEM = 30;
+	const int DIST_PARAGEM_TRAS = 20;
+
+//Manually Attach Motor to Channel 2
+	if (!ledcAttachChannel(ENA, MOTOR_FREQ, MOTOR_RES, MOTOR_CHANNEL_A)) {
+		xSemaphoreTake(xMutexSerial, portMAX_DELAY);
+		{
+			Serial.println("Motor Attach Failed!");
+			xSemaphoreGive(xMutexSerial);
+		}
+	} else {
+		xSemaphoreTake(xMutexSerial, portMAX_DELAY);
+		{
+			Serial.println("MOTOR Attached Successfully via Native LEDC");
+			xSemaphoreGive(xMutexSerial);
+			//Manually Attach Motor to Channel 4
+			if (!ledcAttachChannel(ENB, MOTOR_FREQ, MOTOR_RES,
+			MOTOR_CHANNEL_B)) {
+				xSemaphoreTake(xMutexSerial, portMAX_DELAY);
+				{
+				}
+				Serial.println("Motor Attach Failed!");
+			} else {
+				Serial.println("MOTOR Attached Successfully via Native LEDC");
+				xSemaphoreGive(xMutexSerial);
+			}
+
+			parar();
+
+			for (;;) {
+				if (uxSemaphoreGetCount(xSemaforoContagem) >= MAX_INCIDENTES) {
+					parar();
+					xSemaphoreTake(xMutexSerial, portMAX_DELAY);
+					{
+						Serial.println("--- GAME OVER: LIMITE ATINGIDO ---");
+						Serial.println("Contador a Zero. Aguardando Start.");
+						xSemaphoreGive(xMutexSerial);
+					}
+					mensagemEstado = "FIM! A REINICIAR...";
+
+					// Espera 3 segundos para leres a mensagem
+					vTaskDelay(pdMS_TO_TICKS(3000));
+
+					// --- RESET DO CONTADOR ---
+					// 1. Destrói o velho
+					vSemaphoreDelete(xSemaforoContagem);
+					// 2. Cria um novo a zeros
+					xSemaforoContagem = xSemaphoreCreateCounting(MAX_INCIDENTES,
+							0);
+
+					xSemaphoreTake(xMutexSerial, portMAX_DELAY);
+					{
+						Serial.println("AGUARDANDO START");
+						xSemaphoreGive(xMutexSerial);
+					}
+					mensagemEstado = "PRESSIONE START";
+
+					// Desliga o sistema
+					sistemaAtivo = false;
+
+					// Volta ao início do loop para entrar no modo de espera
+					continue;
+				}
+
+				if (sistemaAtivo == false) {
+					parar();
+					mensagemEstado = "AGUARDANDO START";
+					vTaskDelay(pdMS_TO_TICKS(100));
+					continue; // Volta ao início
+				}
+
+				int leituraLiDAR = 0;
+
+				// Aguarda dados do LiDAR
+				if (xQueueReceive(xQueueLIDAR, &leituraLiDAR,
+				portMAX_DELAY) == pdPASS) {
+
+					// DETEÇÃO FRONTAL (Zona central: 5º a 175º)
+					bool obstaculoFrente = (anguloAtual > 5 && anguloAtual < 175
+							&& leituraLiDAR < DIST_PARAGEM && leituraLiDAR > 0);
+
+					if (obstaculoFrente) {
+						mensagemEstado = "OBSTACULO! PARAR";
+						xSemaphoreTake(xMutexSerial, portMAX_DELAY);
+						{
+							Serial.println(" OBSTACULO! PARAR");
+							xSemaphoreGive(xMutexSerial);
+						}
+
+						xSemaphoreGive(xSemaforoContagem);
+
+						if (xSemaphoreTake(xMutexSerial,
+								portMAX_DELAY) == pdPASS) {
+							Serial.print("OBSTACULO! Total: ");
+							Serial.println(
+									uxSemaphoreGetCount(xSemaforoContagem));
+							xSemaphoreGive(xMutexSerial); // Libertar Mutex
+						}
+						// PARAR
+						mensagemEstado = "OBSTACULO! PARAR";
+						parar();
+
+						// ===========================
+						// --- AUMENTAR PRIORIDADE ---
+						// ===========================
+						// 1. Obter a prioridade atual desta tarefa (Motores)
+						uxPriority = uxTaskPriorityGet(NULL);
+
+						// --- VERIFICAR ANTES ---
+						UBaseType_t pAntes = uxTaskPriorityGet(
+								xHandleSensorTras);
+						Serial.print(" Prioridade Sensores (Antes): ");
+						Serial.println(pAntes);
+
+						// 2. Colocar Sensores de Trás ACIMA dos Motores
+						Serial.println(" Subindo prioridade Sensores Tras...");
+						vTaskPrioritySet(xHandleSensorTras, (uxPriority + 1));
+
+						// --- VERIFICAR DEPOIS ---
+						UBaseType_t pDepois = uxTaskPriorityGet(
+								xHandleSensorTras);
+						Serial.print("Prioridade Sensores (AGORA): ");
+						Serial.println(pDepois);
+
+						vTaskDelay(pdMS_TO_TICKS(100)); // Pequena pausa para não forçar engrenagens e atualizar distancia
+
+						// --- RECUAR ---
+						mensagemEstado = "A RECUAR...";
+						Serial.println(" A recuar...");
+						moverTras(100);
+
+						bool paragemEmergencia = false;
+
+						for (int i = 0; i < 200; i++) {
+
+							// A. Espreitar os sensores de trás
+							// Usamos tempo 0 para ser instantâneo
+							if (xQueuePeek(xQueueSensores, &dadosTras,
+									0) == pdPASS) {
+
+								// Verificar se ALGUM sensor vê algo a menos de 20cm
+								if ((dadosTras.distL < DIST_PARAGEM_TRAS
+										&& dadosTras.distL > 0)
+										|| (dadosTras.distC < DIST_PARAGEM_TRAS
+												&& dadosTras.distC > 0)
+										|| (dadosTras.distR < DIST_PARAGEM_TRAS
+												&& dadosTras.distR > 0)) {
+									mensagemEstado =
+											"PARAR! Obstaculo atras detetado!";
+									Serial.println(
+											" PARAR! Obstaculo atras detetado!");
+									paragemEmergencia = true;
+									break; // SAI DO LOOP IMEDIATAMENTE!
+								}
+							}
+
+							// C. Espera 10ms antes de verificar outra vez
+							vTaskDelay(pdMS_TO_TICKS(10));
+						}
+
+						parar();
+						vTaskDelay(pdMS_TO_TICKS(100));
+
+						Serial.println(" Baixando prioridade Sensores Tras...");
+
+						// Voltamos a colocar os sensores na prioridade 1
+						vTaskPrioritySet(xHandleSensorTras, 1);
+
+						// --- DESVIO INTELIGENTE ---
+						// Verifica onde estava o servo quando detetou o obstáculo
+						if (anguloAtual > 90) {
+							// O Servo estava a olhar para a ESQUERDA -> Viramos para a DIREITA
+							mensagemEstado = "OBS.ESQ -> VIRAR DIR";
+							Serial.println(" Obstaculo a Esq -> Virar Direita");
+							rodarDireita(255);
+						} else {
+							// O Servo estava a olhar para a DIREITA -> Viramos para a ESQUERDA
+							mensagemEstado = "OBS.DIR -> VIRAR ESQ";
+							Serial.println(
+									" Obstaculo a Dir -> Virar Esquerda");
+							rodarEsquerda(255);
+						}
+
+						// Tempo que fica a rodar
+						vTaskDelay(pdMS_TO_TICKS(400));
+
+						// Finaliza manobra
+						parar();
+						vTaskDelay(pdMS_TO_TICKS(200));
+					} else {
+						// --- CAMINHO LIVRE ---
+						mensagemEstado = "CAMINHO LIVRE";
+						moverFrente(150);
+					}
+				}
+			}
+		}
+	}
+}
+
+void gerirBuzzer(int distancia) {
+	static unsigned long ultimoTempo = 0;
+	static bool estadoSom = false; // Guarda se o buzzer está LIGADO ou DESLIGADO
+
+	// PERIGO (Som Contínuo)
+	if (distancia > 0 && distancia <= 20) {
+		// Só liga o tone se ele ainda não estiver ligado (evita reiniciar o timer)
+		if (!estadoSom) {
+			tone(PIN_BUZZER, 1000);
+			estadoSom = true;
+		}
+	}
+
+	// AVISO (Bip-Bip)
+	else if (distancia > 20 && distancia <= 50) {
+
+		int intervalo = map(distancia, 20, 50, 50, 400);
+
+		if (millis() - ultimoTempo > intervalo) {
+			ultimoTempo = millis();
+
+			if (estadoSom) {
+				// Se estava a tocar, CALA-SE
+				noTone(PIN_BUZZER);
+				estadoSom = false;
+			} else {
+				// Se estava calado, TOCA
+				tone(PIN_BUZZER, 1000);
+				estadoSom = true;
+			}
+		}
+	}
+
+	// LONGE
+	else {
+		// Se já estiver false, não fazemos nada.
+		if (estadoSom == true) {
+			noTone(PIN_BUZZER);
+			estadoSom = false;
+		}
+	}
+}
+
+void IRAM_ATTR isrStart() {
+
+// 1. Captura o tempo atual
+	start_time = millis();
+
+// 2. Verifica se passaram 250ms desde o último clique válido
+	if ((start_time - last_start_time) > DEBOUNCE_DELAY) {
+
+		// Ação válida: Ativar o robô
+		sistemaAtivo = true;
+
+		// Atualiza o tempo do último clique válido
+		last_start_time = start_time;
+	}
+}
+/*void IRAM_ATTR isrStop() {
+ stop_time = millis();
+
+ // Debounce (250ms)
+ if ((stop_time - last_stop_time) > DEBOUNCE_DELAY) {
+
+ // --- AQUI ESTÁ A CORREÇÃO ---
+ // Verifica se o botão está REALMENTE pressionado (nível lógico 0).
+ // Se foi um ruído elétrico dos motores, isto vai dar HIGH e ignoramos.
+ if (digitalRead(EMERGENCIA) == LOW) {
+ sistemaAtivo = false;
+ last_stop_time = stop_time;
+ }
+ }
+ }
+ */
+
+// ==========================================
+// FUNÇÕES AUXILIARES
+// ==========================================
+void moverFrente(int velocidade) {
+	digitalWrite(IN1, HIGH);
+	digitalWrite(IN2, LOW);
+	ledcWrite(ENA, velocidade);
+	digitalWrite(IN3, HIGH);
+	digitalWrite(IN4, LOW);
+	ledcWrite(ENB, velocidade);
+}
+void moverTras(int velocidade) {
+	digitalWrite(IN1, LOW);
+	digitalWrite(IN2, HIGH);
+	ledcWrite(ENA, velocidade);
+	digitalWrite(IN3, LOW);
+	digitalWrite(IN4, HIGH);
+	ledcWrite(ENB, velocidade);
+}
+void rodarEsquerda(int velocidade) {
+	digitalWrite(IN1, LOW);
+	digitalWrite(IN2, HIGH);
+	ledcWrite(ENA, velocidade);
+	digitalWrite(IN3, HIGH);
+	digitalWrite(IN4, LOW);
+	ledcWrite(ENB, velocidade);
+}
+void rodarDireita(int velocidade) {
+	digitalWrite(IN1, HIGH);
+	digitalWrite(IN2, LOW);
+	ledcWrite(ENA, velocidade);
+	digitalWrite(IN3, LOW);
+	digitalWrite(IN4, HIGH);
+	ledcWrite(ENB, velocidade);
+}
+void parar() {
+	digitalWrite(IN1, LOW);
+	digitalWrite(IN2, LOW);
+	ledcWrite(ENA, 0);
+	digitalWrite(IN3, LOW);
+	digitalWrite(IN4, LOW);
+	ledcWrite(ENB, 0);
+}
